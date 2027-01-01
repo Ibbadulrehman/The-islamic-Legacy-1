@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { checkAdminRequestAuth } from '@/lib/adminAuth';
 import { getProducts, saveProduct, deleteProduct } from '@/lib/db';
 import { Product } from '@/types';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   if (!checkAdminRequestAuth(req)) {
@@ -41,9 +44,12 @@ export async function POST(req: NextRequest) {
       description: data.description || '',
       price: Number(data.price),
       salePrice: data.salePrice ? Number(data.salePrice) : null,
-      images: Array.isArray(data.images) && data.images.length > 0 ? data.images : [
-        'https://images.unsplash.com/photo-1591604466107-ec97de577aff?auto=format&fit=crop&w=800&q=80',
-      ],
+      images:
+        Array.isArray(data.images) && data.images.length > 0
+          ? data.images
+          : [
+              'https://images.unsplash.com/photo-1591604466107-ec97de577aff?auto=format&fit=crop&w=800&q=80',
+            ],
       video: data.video ? String(data.video).trim() : undefined,
       categoryId: data.categoryId,
       sku: data.sku || `TIL-SKU-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -63,6 +69,10 @@ export async function POST(req: NextRequest) {
     };
 
     const saved = await saveProduct(product);
+
+    // Website ka purana cache clear kar ke naya product live karein
+    revalidatePath('/', 'layout');
+
     return NextResponse.json({ success: true, product: saved });
   } catch (error) {
     console.error('Error saving product:', error);
@@ -84,6 +94,7 @@ export async function DELETE(req: NextRequest) {
 
   const deleted = await deleteProduct(id);
   if (deleted) {
+    revalidatePath('/', 'layout');
     return NextResponse.json({ success: true, message: 'Product deleted' });
   }
   return NextResponse.json({ success: false, message: 'Product not found' }, { status: 404 });
