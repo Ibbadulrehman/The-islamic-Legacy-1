@@ -201,17 +201,60 @@ export async function saveCategory(category: Category): Promise<Category> {
   return category;
 }
 
-export async function deleteCategory(id: string): Promise<boolean> {
-  await deleteFirestoreDoc('categories', id, { strict: true });
-
+export async function deleteCategory(idOrSlug: string): Promise<boolean> {
+  const targetKey = idOrSlug.trim();
   const db = readDb();
+
+  const existing = db.categories.find(
+    (c) => c.id === targetKey || c.slug === targetKey
+  );
+
+  const idsToTry = new Set<string>([targetKey]);
+  if (existing?.id) idsToTry.add(existing.id);
+  if (existing?.slug) idsToTry.add(existing.slug);
+
+  let firestoreDeleted = false;
+
+  if (firestore) {
+    try {
+      const snap = await getDocs(collection(firestore, 'categories'));
+      snap.forEach((d) => {
+        const data = d.data() as Partial<Category>;
+        if (
+          d.id === targetKey ||
+          data.id === targetKey ||
+          data.slug === targetKey ||
+          (existing && (d.id === existing.id || data.slug === existing.slug))
+        ) {
+          idsToTry.add(d.id);
+        }
+      });
+    } catch (err) {
+      console.error('[DB ERROR] Failed to scan categories before delete:', err);
+    }
+
+    for (const docId of idsToTry) {
+      try {
+        await deleteFirestoreDoc('categories', docId, { strict: true });
+        firestoreDeleted = true;
+      } catch (err) {
+        // Ignore missing doc IDs; keep trying remaining candidate keys
+        console.warn(`[DB WARN] Category delete skipped for ${docId}:`, err);
+      }
+    }
+  }
+
   const initialLen = db.categories.length;
-  db.categories = db.categories.filter((c) => c.id !== id);
+  db.categories = db.categories.filter(
+    (c) => !idsToTry.has(c.id) && (!c.slug || !idsToTry.has(c.slug))
+  );
   const localDeleted = db.categories.length !== initialLen;
+
   if (localDeleted) {
     writeDb(db);
   }
-  return localDeleted || Boolean(firestore);
+
+  return localDeleted || firestoreDeleted;
 }
 
 // ----------------- Product Operations -----------------
