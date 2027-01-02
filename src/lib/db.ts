@@ -123,26 +123,47 @@ async function fetchFirestoreCollection<T>(name: string): Promise<T[] | null> {
     const list: T[] = [];
     snap.forEach((d) => list.push(d.data() as T));
     return list;
-  } catch {
+  } catch (err) {
+    console.error(`[DB ERROR] Failed to fetch collection ${name}:`, err);
     return null;
   }
 }
 
-async function writeFirestoreDoc(col: string, id: string, data: any): Promise<void> {
-  if (!firestore) return;
+async function writeFirestoreDoc(
+  col: string,
+  id: string,
+  data: any,
+  options?: { strict?: boolean }
+): Promise<void> {
+  if (!firestore) {
+    const msg = `[DB ERROR] Firestore is not initialized for ${col}/${id}`;
+    if (options?.strict) throw new Error(msg);
+    console.error(msg);
+    return;
+  }
   try {
     await setDoc(doc(firestore, col, id), stripUndefined(data));
-  } catch {
-    // Fallback to local db/memory when Firestore rules or network are unavailable
+  } catch (err: any) {
+    console.error(`[DB ERROR] Failed to write ${col}/${id} to Firestore:`, err);
+    if (options?.strict) {
+      throw new Error(err?.message || `Firestore write failed for ${col}/${id}`);
+    }
   }
 }
 
-async function deleteFirestoreDoc(col: string, id: string): Promise<void> {
+async function deleteFirestoreDoc(
+  col: string,
+  id: string,
+  options?: { strict?: boolean }
+): Promise<void> {
   if (!firestore) return;
   try {
     await deleteDoc(doc(firestore, col, id));
-  } catch {
-    // Fallback silently
+  } catch (err: any) {
+    console.error(`[DB ERROR] Failed to delete ${col}/${id} from Firestore:`, err);
+    if (options?.strict) {
+      throw new Error(err?.message || `Firestore delete failed for ${col}/${id}`);
+    }
   }
 }
 
@@ -270,17 +291,21 @@ export async function saveProduct(product: Product): Promise<Product> {
       ? { ...product, updatedAt: now }
       : { ...product, createdAt: product.createdAt || now, updatedAt: now };
 
+  // Strict Firestore write first so failures are not masked as "saved"
+  await writeFirestoreDoc('products', savedProd.id, savedProd, { strict: true });
+
   if (index >= 0) {
     db.products[index] = savedProd;
   } else {
     db.products.push(savedProd);
   }
   writeDb(db);
-  await writeFirestoreDoc('products', savedProd.id, savedProd);
   return savedProd;
 }
 
 export async function deleteProduct(id: string): Promise<boolean> {
+  await deleteFirestoreDoc('products', id, { strict: true });
+
   const db = readDb();
   const initialLen = db.products.length;
   db.products = db.products.filter((p) => p.id !== id);
@@ -288,7 +313,6 @@ export async function deleteProduct(id: string): Promise<boolean> {
   if (localDeleted) {
     writeDb(db);
   }
-  await deleteFirestoreDoc('products', id);
   return localDeleted || Boolean(firestore);
 }
 
