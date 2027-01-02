@@ -1,64 +1,52 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { saveCoupon, getCouponByCode, getSettings } from '@/lib/db';
-import { Coupon } from '@/types';
+import { NextResponse } from 'next/server';
+import { getCoupons, getSettings } from '@/lib/db';
 
 export const dynamic = 'force-dynamic';
 
-function generateRandomCode(): string {
-  // Generate random 4-character alphanumeric string (excluding confusing characters like O, 0, I, 1)
-  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-  let suffix = '';
-  for (let i = 0; i < 4; i++) {
-    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return `LEGACY5-${suffix}`;
-}
-
-export async function POST(req: NextRequest) {
+export async function POST() {
   try {
-    const settings = await getSettings();
-    const discountPercent = settings?.welcomeOfferDiscountPercent || 5;
+    const [allCoupons, settings] = await Promise.all([
+      getCoupons(),
+      getSettings(),
+    ]);
 
-    // Generate a unique code
-    let uniqueCode = generateRandomCode();
-    let existing = await getCouponByCode(uniqueCode);
-    let attempts = 0;
+    const now = Date.now();
+    const activeCoupons = allCoupons.filter(
+      (c) =>
+        c.isActive &&
+        (!c.expiryDate || new Date(c.expiryDate).getTime() > now) &&
+        (!c.usageLimit || c.usedCount < c.usageLimit)
+    );
 
-    // Retry if collision occurs
-    while (existing && attempts < 5) {
-      uniqueCode = generateRandomCode();
-      existing = await getCouponByCode(uniqueCode);
-      attempts++;
+    // Prefer the Admin's custom stylish coupons (exclude old auto-generated LEGACY5-XXXX ones)
+    const customCoupons = activeCoupons.filter(
+      (c) => !c.code.toUpperCase().startsWith('LEGACY5-')
+    );
+
+    const pool = customCoupons.length > 0 ? customCoupons : activeCoupons;
+
+    if (pool.length > 0) {
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      return NextResponse.json({
+        success: true,
+        code: chosen.code,
+        discountPercent: chosen.discountPercent,
+        message: 'Your exclusive discount code is ready!',
+      });
     }
 
-    const newCoupon: Coupon = {
-      id: `coup-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-      code: uniqueCode,
-      discountPercent: discountPercent,
-      minOrderAmount: 0,
-      expiryDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(), // 30 days validity
-      usageLimit: 1, // Single-use personal discount
-      usedCount: 0,
-      isActive: true,
-      allowStacking: false,
-      createdAt: new Date().toISOString(),
-    };
-
-    await saveCoupon(newCoupon);
-
+    // Fallback to configured Store Settings welcome offer without inserting new rows
     return NextResponse.json({
       success: true,
-      code: uniqueCode,
-      discountPercent: discountPercent,
-      message: 'Your exclusive personal 5% discount code has been generated!',
+      code: settings?.welcomeOfferCouponCode || 'LEGACY5',
+      discountPercent: settings?.welcomeOfferDiscountPercent || 5,
+      message: 'Your exclusive discount code is ready!',
     });
-  } catch (error: any) {
-    console.error('Error generating unique coupon:', error);
-    // Fallback gracefully
-    const fallbackCode = `LEGACY5-${Math.floor(1000 + Math.random() * 9000)}`;
+  } catch (error) {
+    console.error('Error selecting welcome coupon:', error);
     return NextResponse.json({
       success: true,
-      code: fallbackCode,
+      code: 'LEGACY5',
       discountPercent: 5,
     });
   }
