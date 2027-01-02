@@ -123,59 +123,33 @@ async function fetchFirestoreCollection<T>(name: string): Promise<T[] | null> {
     const list: T[] = [];
     snap.forEach((d) => list.push(d.data() as T));
     return list;
-  } catch (err) {
-    console.error(`[DB ERROR] Failed to fetch collection ${name}:`, err);
+  } catch {
     return null;
   }
 }
 
-async function writeFirestoreDoc(
-  col: string,
-  id: string,
-  data: any,
-  options?: { strict?: boolean }
-): Promise<void> {
-  if (!firestore) {
-    const msg = `[DB ERROR] Firestore is not initialized for ${col}/${id}`;
-    if (options?.strict) throw new Error(msg);
-    console.error(msg);
-    return;
-  }
+async function writeFirestoreDoc(col: string, id: string, data: any): Promise<void> {
+  if (!firestore) return;
   try {
     await setDoc(doc(firestore, col, id), stripUndefined(data));
-  } catch (err: any) {
-    console.error(`[DB ERROR] Failed to write ${col}/${id} to Firestore:`, err);
-    if (options?.strict) {
-      throw new Error(err?.message || `Firestore write failed for ${col}/${id}`);
-    }
+  } catch {
+    // Fallback to local db/memory when Firestore rules or network are unavailable
   }
 }
 
-async function deleteFirestoreDoc(
-  col: string,
-  id: string,
-  options?: { strict?: boolean }
-): Promise<void> {
-  if (!firestore) {
-    const msg = `[DB ERROR] Firestore is not initialized for ${col}/${id}`;
-    if (options?.strict) throw new Error(msg);
-    console.error(msg);
-    return;
-  }
+async function deleteFirestoreDoc(col: string, id: string): Promise<void> {
+  if (!firestore) return;
   try {
     await deleteDoc(doc(firestore, col, id));
-  } catch (err: any) {
-    console.error(`[DB ERROR] Failed to delete ${col}/${id} from Firestore:`, err);
-    if (options?.strict) {
-      throw new Error(err?.message || `Firestore delete failed for ${col}/${id}`);
-    }
+  } catch {
+    // Fallback silently
   }
 }
 
 // ----------------- Category Operations -----------------
 export async function getCategories(): Promise<Category[]> {
   const remote = await fetchFirestoreCollection<Category>('categories');
-  if (remote && remote.length > 0) {
+  if (remote !== null) {
     return remote.sort((a, b) => (a.order || 0) - (b.order || 0));
   }
   const db = readDb();
@@ -188,8 +162,6 @@ export async function getCategoryBySlug(slug: string): Promise<Category | null> 
 }
 
 export async function saveCategory(category: Category): Promise<Category> {
-  await writeFirestoreDoc('categories', category.id, category, { strict: true });
-
   const db = readDb();
   const index = db.categories.findIndex((c) => c.id === category.id);
   if (index >= 0) {
@@ -198,62 +170,20 @@ export async function saveCategory(category: Category): Promise<Category> {
     db.categories.push(category);
   }
   writeDb(db);
+  await writeFirestoreDoc('categories', category.id, category);
   return category;
 }
 
-export async function deleteCategory(idOrSlug: string): Promise<boolean> {
-  const targetKey = idOrSlug.trim();
+export async function deleteCategory(id: string): Promise<boolean> {
   const db = readDb();
-
-  const existing = db.categories.find(
-    (c) => c.id === targetKey || c.slug === targetKey
-  );
-
-  const idsToTry = new Set<string>([targetKey]);
-  if (existing?.id) idsToTry.add(existing.id);
-  if (existing?.slug) idsToTry.add(existing.slug);
-
-  let firestoreDeleted = false;
-
-  if (firestore) {
-    try {
-      const snap = await getDocs(collection(firestore, 'categories'));
-      snap.forEach((d) => {
-        const data = d.data() as Partial<Category>;
-        if (
-          d.id === targetKey ||
-          data.id === targetKey ||
-          data.slug === targetKey ||
-          (existing && (d.id === existing.id || data.slug === existing.slug))
-        ) {
-          idsToTry.add(d.id);
-        }
-      });
-    } catch (err) {
-      console.error('[DB ERROR] Failed to scan categories before delete:', err);
-    }
-
-    for (const docId of idsToTry) {
-      try {
-        await deleteFirestoreDoc('categories', docId, { strict: true });
-        firestoreDeleted = true;
-      } catch (err) {
-        console.warn(`[DB WARN] Category delete skipped for ${docId}:`, err);
-      }
-    }
-  }
-
   const initialLen = db.categories.length;
-  db.categories = db.categories.filter(
-    (c) => !idsToTry.has(c.id) && (!c.slug || !idsToTry.has(c.slug))
-  );
+  db.categories = db.categories.filter((c) => c.id !== id);
   const localDeleted = db.categories.length !== initialLen;
-
   if (localDeleted) {
     writeDb(db);
   }
-
-  return localDeleted || firestoreDeleted;
+  await deleteFirestoreDoc('categories', id);
+  return localDeleted || Boolean(firestore);
 }
 
 // ----------------- Product Operations -----------------
@@ -268,7 +198,7 @@ export async function getProducts(options?: {
 }): Promise<Product[]> {
   const remoteProducts = await fetchFirestoreCollection<Product>('products');
   const db = readDb();
-  let list = remoteProducts && remoteProducts.length > 0 ? [...remoteProducts] : [...db.products];
+  let list = remoteProducts !== null ? [...remoteProducts] : [...db.products];
 
   // Default to published only unless explicitly requested
   if (options?.status !== 'all') {
@@ -340,21 +270,17 @@ export async function saveProduct(product: Product): Promise<Product> {
       ? { ...product, updatedAt: now }
       : { ...product, createdAt: product.createdAt || now, updatedAt: now };
 
-  // Strict Firestore write first so failures are not masked as "saved"
-  await writeFirestoreDoc('products', savedProd.id, savedProd, { strict: true });
-
   if (index >= 0) {
     db.products[index] = savedProd;
   } else {
     db.products.push(savedProd);
   }
   writeDb(db);
+  await writeFirestoreDoc('products', savedProd.id, savedProd);
   return savedProd;
 }
 
 export async function deleteProduct(id: string): Promise<boolean> {
-  await deleteFirestoreDoc('products', id, { strict: true });
-
   const db = readDb();
   const initialLen = db.products.length;
   db.products = db.products.filter((p) => p.id !== id);
@@ -362,13 +288,14 @@ export async function deleteProduct(id: string): Promise<boolean> {
   if (localDeleted) {
     writeDb(db);
   }
+  await deleteFirestoreDoc('products', id);
   return localDeleted || Boolean(firestore);
 }
 
 // ----------------- Coupon Operations -----------------
 export async function getCoupons(): Promise<Coupon[]> {
   const remote = await fetchFirestoreCollection<Coupon>('coupons');
-  if (remote && remote.length > 0) {
+  if (remote !== null) {
     return remote;
   }
   const db = readDb();
@@ -382,10 +309,11 @@ export async function getCouponByCode(code: string): Promise<Coupon | null> {
 }
 
 export async function saveCoupon(coupon: Coupon): Promise<Coupon> {
-  coupon.code = coupon.code.trim().toUpperCase();
-  await writeFirestoreDoc('coupons', coupon.code, coupon, { strict: true });
+  const allCoupons = await getCoupons();
+  const previousById = allCoupons.find((c) => c.id === coupon.id);
 
   const db = readDb();
+  coupon.code = coupon.code.trim().toUpperCase();
   const index = db.coupons.findIndex((c) => c.id === coupon.id || c.code === coupon.code);
   if (index >= 0) {
     db.coupons[index] = { ...coupon };
@@ -393,72 +321,33 @@ export async function saveCoupon(coupon: Coupon): Promise<Coupon> {
     db.coupons.push(coupon);
   }
   writeDb(db);
+
+  if (previousById && previousById.code.toUpperCase() !== coupon.code) {
+    await deleteFirestoreDoc('coupons', previousById.code);
+  }
+  await writeFirestoreDoc('coupons', coupon.code, coupon);
   return coupon;
 }
 
-export async function deleteCoupon(idOrCode: string): Promise<boolean> {
-  const targetKey = idOrCode.trim();
-  const upperKey = targetKey.toUpperCase();
+export async function deleteCoupon(id: string): Promise<boolean> {
+  const allCoupons = await getCoupons();
+  const target = allCoupons.find((c) => c.id === id || c.code === id);
+
   const db = readDb();
-
-  const existing = db.coupons.find(
-    (c) => c.id === targetKey || c.code.toUpperCase() === upperKey
-  );
-
-  const idsToTry = new Set<string>([targetKey, upperKey]);
-  if (existing?.id) idsToTry.add(existing.id);
-  if (existing?.code) idsToTry.add(existing.code.trim().toUpperCase());
-
-  let firestoreDeleted = false;
-
-  if (firestore) {
-    try {
-      const snap = await getDocs(collection(firestore, 'coupons'));
-      snap.forEach((d) => {
-        const data = d.data() as Partial<Coupon>;
-        const docCode = (data.code || '').toUpperCase();
-        if (
-          d.id === targetKey ||
-          d.id.toUpperCase() === upperKey ||
-          data.id === targetKey ||
-          docCode === upperKey ||
-          (existing &&
-            (d.id === existing.id ||
-              d.id.toUpperCase() === existing.code.toUpperCase() ||
-              docCode === existing.code.toUpperCase()))
-        ) {
-          idsToTry.add(d.id);
-        }
-      });
-    } catch (err) {
-      console.error('[DB ERROR] Failed to scan coupons before delete:', err);
-    }
-
-    for (const docId of idsToTry) {
-      try {
-        await deleteFirestoreDoc('coupons', docId, { strict: true });
-        firestoreDeleted = true;
-      } catch (err) {
-        console.warn(`[DB WARN] Coupon delete skipped for ${docId}:`, err);
-      }
-    }
-  }
-
   const initialLen = db.coupons.length;
-  db.coupons = db.coupons.filter(
-    (c) =>
-      c.id !== targetKey &&
-      c.code.toUpperCase() !== upperKey &&
-      !idsToTry.has(c.id) &&
-      !idsToTry.has(c.code.toUpperCase())
-  );
+  db.coupons = db.coupons.filter((c) => c.id !== id && c.code !== id);
   const localDeleted = db.coupons.length !== initialLen;
-
   if (localDeleted) {
     writeDb(db);
   }
 
-  return localDeleted || firestoreDeleted;
+  if (target) {
+    await deleteFirestoreDoc('coupons', target.code);
+    await deleteFirestoreDoc('coupons', target.id);
+  } else {
+    await deleteFirestoreDoc('coupons', id);
+  }
+  return localDeleted || Boolean(target);
 }
 
 export async function incrementCouponUsage(code: string): Promise<void> {
@@ -512,4 +401,115 @@ export async function createOrder(order: Order): Promise<Order> {
   }
 
   writeDb(db);
-  await writeFirestoreDoc('orders', order
+  await writeFirestoreDoc('orders', order.id, order);
+  return order;
+}
+
+export async function updateOrderStatus(
+  id: string,
+  orderStatus: Order['orderStatus'],
+  paymentStatus?: Order['paymentStatus']
+): Promise<Order | null> {
+  const db = readDb();
+  let order = db.orders.find((o) => o.id === id);
+  if (!order) {
+    const remoteOrders = await getOrders();
+    order = remoteOrders.find((o) => o.id === id);
+    if (order) db.orders.unshift(order);
+  }
+  if (order) {
+    order.orderStatus = orderStatus;
+    if (paymentStatus) {
+      order.paymentStatus = paymentStatus;
+    }
+    writeDb(db);
+    await writeFirestoreDoc('orders', order.id, order);
+    return order;
+  }
+  return null;
+}
+
+export async function deleteOrder(id: string): Promise<boolean> {
+  const db = readDb();
+  const initialLen = db.orders.length;
+  db.orders = db.orders.filter((o) => o.id !== id);
+  const localDeleted = db.orders.length !== initialLen;
+  if (localDeleted) {
+    writeDb(db);
+  }
+  await deleteFirestoreDoc('orders', id);
+  return localDeleted || Boolean(firestore);
+}
+
+// ----------------- Settings Operations -----------------
+export async function getSettings(): Promise<StoreSettings> {
+  if (firestore) {
+    try {
+      const snap = await getDoc(doc(firestore, 'settings', 'store'));
+      if (snap.exists()) {
+        return snap.data() as StoreSettings;
+      }
+    } catch {
+      // Fallback to local db
+    }
+  }
+  const db = readDb();
+  return db.settings;
+}
+
+export async function updateSettings(settings: Partial<StoreSettings>): Promise<StoreSettings> {
+  const db = readDb();
+  const current = await getSettings();
+  db.settings = { ...current, ...settings };
+  writeDb(db);
+  await writeFirestoreDoc('settings', 'store', db.settings);
+  return db.settings;
+}
+
+// ----------------- Review Operations -----------------
+export async function getReviews(options?: {
+  productId?: string;
+  status?: 'approved' | 'pending' | 'hidden' | 'all';
+}): Promise<Review[]> {
+  const remote = await fetchFirestoreCollection<Review>('reviews');
+  const db = readDb();
+  let list = remote !== null ? [...remote] : [...(db.reviews || [])];
+
+  if (options?.status !== 'all') {
+    const requiredStatus = options?.status || 'approved';
+    list = list.filter((r) => r.status === requiredStatus);
+  }
+
+  if (options?.productId) {
+    list = list.filter((r) => r.productId === options.productId);
+  }
+
+  return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function saveReview(review: Review): Promise<Review> {
+  const db = readDb();
+  if (!db.reviews) db.reviews = [];
+  const index = db.reviews.findIndex((r) => r.id === review.id);
+  if (index >= 0) {
+    db.reviews[index] = { ...review };
+  } else {
+    db.reviews.unshift(review);
+  }
+  writeDb(db);
+  await writeFirestoreDoc('reviews', review.id, review);
+  return review;
+}
+
+export async function deleteReview(id: string): Promise<boolean> {
+  const db = readDb();
+  if (!db.reviews) db.reviews = [];
+  const initialLen = db.reviews.length;
+  db.reviews = db.reviews.filter((r) => r.id !== id);
+  const localDeleted = db.reviews.length !== initialLen;
+  if (localDeleted) {
+    writeDb(db);
+  }
+  await deleteFirestoreDoc('reviews', id);
+  return localDeleted || Boolean(firestore);
+}
